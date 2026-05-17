@@ -4,7 +4,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.simple.SimpleJdbcInsert;
-import org.springframework.jdbc.support.rowset.SqlRowSet;
 import org.springframework.stereotype.Repository;
 import ru.yandex.practicum.filmorate.exception.NotFoundException;
 import ru.yandex.practicum.filmorate.model.Film;
@@ -16,15 +15,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.LocalDate;
-import java.util.ArrayList;
-import java.util.Collection;
-import java.util.Collections;
-import java.util.Comparator;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.TreeSet;
-import java.util.stream.Collectors;
+import java.util.*;
 
 @Slf4j
 @Repository
@@ -37,12 +28,15 @@ public class FilmDbStorage implements FilmStorage {
 
     @Override
     public Collection<Film> getAll() {
-        String sqlQuery = "SELECT * FROM films "
-                + "JOIN rating_mpa ON films.rating_id = rating_mpa.rating_id "
-                + "LEFT JOIN film_genres ON film_genres.film_id = films.film_id "
-                + "LEFT JOIN genres ON genres.genre_id = film_genres.genre_id";
+        String sqlQuery = "SELECT f.*, m.rating_name, g.genre_id, g.genre_name "
+                + "FROM films f "
+                + "JOIN rating_mpa m ON f.rating_id = m.rating_id "
+                + "LEFT JOIN film_genres fg ON fg.film_id = f.film_id "
+                + "LEFT JOIN genres g ON g.genre_id = fg.genre_id "
+                + "ORDER BY f.film_id, g.genre_id";
+
         List<Film> films = jdbcTemplate.query(sqlQuery, this::makeFilm);
-        return addGenreForList(films);
+        return groupFilmsByGenres(films);
     }
 
     @Override
@@ -51,11 +45,13 @@ public class FilmDbStorage implements FilmStorage {
                 .withTableName("films")
                 .usingColumns("film_name", "description", "duration", "release_date", "rating_id")
                 .usingGeneratedKeyColumns("film_id")
-                .executeAndReturnKeyHolder(Map.of("film_name", film.getName(),
+                .executeAndReturnKeyHolder(Map.of(
+                        "film_name", film.getName(),
                         "description", film.getDescription(),
                         "duration", film.getDuration(),
                         "release_date", java.sql.Date.valueOf(film.getReleaseDate()),
-                        "rating_id", film.getMpa().getId()))
+                        "rating_id", film.getMpa().getId()
+                ))
                 .getKeys();
         film.setId((Integer) keys.get("film_id"));
         addGenre((Integer) keys.get("film_id"), film.getGenres());
@@ -75,9 +71,7 @@ public class FilmDbStorage implements FilmStorage {
         jdbcTemplate.update(sqlQuery, film.getName(), film.getDescription(), film.getDuration(),
                 film.getReleaseDate(), film.getMpa().getId(), film.getId());
         addGenre(film.getId(), film.getGenres());
-        int filmId = film.getId();
-        film.setGenres(getGenres(filmId));
-        return getById(filmId);
+        return getById(film.getId());
     }
 
     @Override
@@ -92,15 +86,19 @@ public class FilmDbStorage implements FilmStorage {
 
     @Override
     public Film getById(Integer filmId) {
-        String sqlQuery = "SELECT * FROM films "
-                + "JOIN rating_mpa ON films.rating_id = rating_mpa.rating_id "
-                + "WHERE film_id = ?";
-        SqlRowSet srs = jdbcTemplate.queryForRowSet(sqlQuery, filmId);
-        if (srs.next()) {
-            return filmMap(srs);
-        } else {
+        String sqlQuery = "SELECT f.*, m.rating_name, g.genre_id, g.genre_name "
+                + "FROM films f "
+                + "JOIN rating_mpa m ON f.rating_id = m.rating_id "
+                + "LEFT JOIN film_genres fg ON fg.film_id = f.film_id "
+                + "LEFT JOIN genres g ON g.genre_id = fg.genre_id "
+                + "WHERE f.film_id = ? "
+                + "ORDER BY g.genre_id";
+
+        List<Film> films = jdbcTemplate.query(sqlQuery, this::makeFilm, filmId);
+        if (films.isEmpty()) {
             throw new NotFoundException("Movie with ID = " + filmId + " not found");
         }
+        return groupFilmsByGenres(films).get(0);
     }
 
     public void addGenre(int filmId, Set<Genre> genres) {
@@ -116,20 +114,11 @@ public class FilmDbStorage implements FilmStorage {
                 ps.setInt(1, filmId);
                 ps.setInt(2, genresTable.get(i).getId());
             }
+
             public int getBatchSize() {
                 return genresTable.size();
             }
         });
-    }
-
-    private Set<Genre> getGenres(int filmId) {
-        Comparator<Genre> compId = Comparator.comparing(Genre::getId);
-        Set<Genre> genres = new TreeSet<>(compId);
-        String sqlQuery = "SELECT film_genres.genre_id, genres.genre_name FROM film_genres "
-                + "JOIN genres ON genres.genre_id = film_genres.genre_id "
-                + "WHERE film_id = ? ORDER BY genre_id ASC";
-        genres.addAll(jdbcTemplate.query(sqlQuery, this::makeGenre, filmId));
-        return genres;
     }
 
     private void deleteAllGenresById(int filmId) {
@@ -144,7 +133,7 @@ public class FilmDbStorage implements FilmStorage {
     }
 
     public void removeLike(int filmId, int userId) {
-        String sqlQuery = "DELETE likes "
+        String sqlQuery = "DELETE FROM likes "
                 + "WHERE film_id = ? AND user_id = ?";
         jdbcTemplate.update(sqlQuery, filmId, userId);
     }
@@ -153,45 +142,37 @@ public class FilmDbStorage implements FilmStorage {
         if (count == null || count < 1) {
             count = 10;
         }
-        String sqlQuery = "SELECT films.*, rating_mpa.rating_name "
-                + "FROM films "
-                + "LEFT JOIN likes ON likes.film_id = films.film_id "
-                + "JOIN rating_mpa ON films.rating_id = rating_mpa.rating_id "
-                + "GROUP BY films.film_id "
-                + "ORDER BY COUNT(likes.film_id) DESC "
+        String sqlQuery = "SELECT f.*, m.rating_name, g.genre_id, g.genre_name "
+                + "FROM films f "
+                + "LEFT JOIN likes l ON l.film_id = f.film_id "
+                + "JOIN rating_mpa m ON f.rating_id = m.rating_id "
+                + "LEFT JOIN film_genres fg ON fg.film_id = f.film_id "
+                + "LEFT JOIN genres g ON g.genre_id = fg.genre_id "
+                + "GROUP BY f.film_id, f.film_name, f.description, f.duration, f.release_date, f.rating_id, m.rating_name, g.genre_id, g.genre_name "
+                + "ORDER BY COUNT(l.film_id) DESC "
                 + "LIMIT ?";
         return jdbcTemplate.query(sqlQuery, this::makeFilm, count);
     }
 
-    private List<Film> addGenreForList(List<Film> films) {
-        Map<Integer, Film> filmsTable = films.stream().collect(Collectors.toMap(Film::getId, film -> film));
-        String inSql = String.join(", ", Collections.nCopies(filmsTable.size(), "?"));
-        final String sqlQuery = "SELECT * "
-                + "FROM film_genres "
-                + "LEFT OUTER JOIN genres ON film_genres.genre_id = genres.genre_id "
-                + "WHERE film_genres.film_id IN (" + inSql + ") "
-                + "ORDER BY film_genres.genre_id";
-        jdbcTemplate.query(sqlQuery, (rs) -> {
-            filmsTable.get(rs.getInt("film_id")).addGenre(new Genre(rs.getInt("genre_id"),
-                    rs.getString("genre_name")));
-        }, filmsTable.keySet().toArray());
-        return films;
-    }
+    private Film makeFilm(ResultSet rs, int rowNum) throws SQLException {
+        Film film = createFilmFromResultSet(rs);
 
-    private Genre makeGenre(ResultSet rs, int id) throws SQLException {
-        int genreId = rs.getInt("genre_id");
-        String genreName = rs.getString("genre_name");
-        return new Genre(genreId, genreName);
-    }
-
-    private Film makeFilm(ResultSet rs, int id) throws SQLException {
-        int filmId = rs.getInt("film_id");
-        if (rs.wasNull()) {
-            return null;
+        Integer genreId = rs.getInt("genre_id");
+        if (!rs.wasNull()) {
+            String genreName = rs.getString("genre_name");
+            Genre genre = new Genre(genreId, genreName);
+            film.addGenre(genre);
         }
+
+        return film;
+    }
+
+    private Film createFilmFromResultSet(ResultSet rs) throws SQLException {
+        int filmId = rs.getInt("film_id");
         String name = rs.getString("film_name");
         String description = rs.getString("description");
         int duration = rs.getInt("duration");
+
         LocalDate releaseDate = null;
         Timestamp ts = rs.getTimestamp("release_date");
         if (ts != null) {
@@ -200,45 +181,37 @@ public class FilmDbStorage implements FilmStorage {
 
         int mpaId = rs.getInt("rating_id");
         String mpaName = rs.getString("rating_name");
-        RatingMpa mpa = null;
-        if (!rs.wasNull()) {
-            mpa = new RatingMpa(mpaId, mpaName);
-        }
+        RatingMpa mpa = new RatingMpa(mpaId, mpaName);
 
-        Set<Genre> genres = getGenres(filmId);
         return Film.builder()
                 .id(filmId)
                 .name(name)
                 .description(description)
                 .duration(duration)
-                .genres(genres)
                 .mpa(mpa)
                 .releaseDate(releaseDate)
+                .genres(new TreeSet<>(Comparator.comparing(Genre::getId)))
                 .build();
     }
 
-    private Film filmMap(SqlRowSet srs) {
-        int id = srs.getInt("film_id");
-        String name = srs.getString("film_name");
-        String description = srs.getString("description");
-        int duration = srs.getInt("duration");
-        LocalDate releaseDate = null;
-        Timestamp ts = srs.getTimestamp("release_date");
-        if (ts != null) {
-            releaseDate = ts.toLocalDateTime().toLocalDate();
+    private Genre makeGenre(ResultSet rs, int id) throws SQLException {
+        int genreId = rs.getInt("genre_id");
+        String genreName = rs.getString("genre_name");
+        return new Genre(genreId, genreName);
+    }
+
+    private List<Film> groupFilmsByGenres(List<Film> films) {
+        Map<Integer, Film> filmMap = new LinkedHashMap<>();
+
+        for (Film film : films) {
+            Film existingFilm = filmMap.get(film.getId());
+            if (existingFilm == null) {
+                filmMap.put(film.getId(), film);
+            } else {
+                existingFilm.getGenres().addAll(film.getGenres());
+            }
         }
-        int mpaId = srs.getInt("rating_id");
-        String mpaName = srs.getString("rating_name");
-        RatingMpa mpa = new RatingMpa(mpaId, mpaName);
-        Set<Genre> genres = getGenres(id);
-        return Film.builder()
-                .id(id)
-                .name(name)
-                .description(description)
-                .duration(duration)
-                .mpa(mpa)
-                .genres(genres)
-                .releaseDate(releaseDate)
-                .build();
+
+        return new ArrayList<>(filmMap.values());
     }
 }
